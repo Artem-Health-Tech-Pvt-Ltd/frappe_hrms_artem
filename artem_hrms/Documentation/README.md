@@ -155,10 +155,12 @@ flowchart TD
 | `payload_mappings` | Table | Mapping | Child table of `Biometric Vendor Payload Mapping`. |
 
 #### Model Controller Logic (`biometric_vendor_configuration.py`)
-1. **Mandatory Mapping Validation:** Asserts `payload_mappings` has at least one valid row.
-2. **JSON Header Validation:** Tests both `custom_headers` and `update_custom_headers` with `json.loads()` and enforces dictionary root type.
-3. **Key Uniqueness:** Asserts each `vendor_key` in the child table is strictly unique.
-4. **Field Introspection:** Introspects Frappe `Employee` meta definitions to verify every `frappe_field` mapped exists on the DocType.
+1. **Secret Preservation (`preserve_existing_secrets`):** Prevents unrelated saves or auth-mode switches from wiping previously saved `__Auth` secrets via `ignore_save_passwords` and dummy mask restoration.
+2. **Early Authentication Validation (`validate_auth_configurations`):** Branches by the selected `auth_type` (and `update_auth_type` when set) and validates only the required credentials for that mode immediately on form save (`VendorConfigurationError`). `No Auth` skips credential lookups completely.
+3. **Mandatory Mapping Validation:** Asserts `payload_mappings` has at least one valid row.
+4. **JSON Header Validation:** Tests both `custom_headers` and `update_custom_headers` with `json.loads()` and enforces dictionary root type.
+5. **Key Uniqueness:** Asserts each `vendor_key` in the child table is strictly unique.
+6. **Field Introspection:** Introspects Frappe `Employee` meta definitions to verify every `frappe_field` mapped exists on the DocType.
 
 ---
 
@@ -174,11 +176,11 @@ flowchart TD
 | `is_mandatory` | Check | If true, halts creation sync if field has no value on the Employee record. |
 
 #### Transformation Rule
-In `biometric_vendor_payload_mapping.py`, the `transform_value` method automatically normalizes branch names:
+In `biometric_vendor_payload_mapping.py`, the `transform_value` method automatically normalizes outgoing Sion branch names (Frappe DB stores it with comma; outgoing vendor payload sends it without comma):
 ```python
 BRANCH_MAPPING = {
-    "Lokmanya Tilak Municipal Medical College and General Hospital Sion": 
-    "Lokmanya Tilak Municipal Medical College and General Hospital, Sion"
+    "Lokmanya Tilak Municipal Medical College and General Hospital, Sion": 
+    "Lokmanya Tilak Municipal Medical College and General Hospital Sion"
 }
 ```
 
@@ -414,7 +416,8 @@ When an already-synced employee changes:
 1. `get_changed_mapped_fields(doc, old, vendor_config)` calculates the exact difference between the previous and new documents.
 2. If no vendor-mapped fields changed, the sync job returns immediately without making an HTTP call.
 3. If mapped fields changed, `build_payload(doc, vendor_config, is_update=True, modified_fields=changed)` builds a delta payload:
-   - Includes **only** modified fields.
+   - Includes **modified fields**.
+   - **Always includes fields marked `is_mandatory=1`** in `Payload Mappings`.
    - **Always includes the mandatory UUID** (`attendance_device_id`).
    - Automatically handles name splitting (`first_name`, `middle_name`, `last_name`).
    - Resolves administrative officer device IDs.
@@ -428,7 +431,7 @@ When an already-synced employee changes:
   "employee_id": "HR-EMP-00124",
   "first_name": "Ramesh",
   "last_name": "Patil",
-  "branch": "Lokmanya Tilak Municipal Medical College and General Hospital, Sion",
+  "branch": "Lokmanya Tilak Municipal Medical College and General Hospital Sion",
   "department": "Cardiology",
   "designation": "Staff Nurse"
 }
@@ -449,16 +452,18 @@ When an already-synced employee changes:
 
 The HTTP client in `vendor_integration/api.py` dynamically dispatches requests:
 
-1. **Independent Auth Resolution:**
-   - If `is_update=True` and Update Auth is configured $\rightarrow$ uses `update_auth_type`, `update_token`, `update_username`, `update_password`, `update_api_key`, `update_custom_headers`.
-   - Otherwise $\rightarrow$ uses primary Creation Auth credentials.
+1. **Mode-Branched Auth Resolution (`resolve_vendor_auth`):**
+   - Inspects the active `auth_type` (`update_auth_type` when `is_update=True` and configured, otherwise `auth_type`) **before** touching any Password fields.
+   - `No Auth` / unset skips all `get_password` lookups completely.
+   - Requests secrets with `raise_exception=False` (`safe_get_password`), raising a descriptive `VendorConfigurationError` naming the exact missing field and `Biometric Vendor Configuration` record if a required credential is unset.
 2. **Supported Authentication Methods:**
-   - `Bearer Token` $\rightarrow$ `Authorization: Bearer <token>`
-   - `Basic Auth` $\rightarrow$ `requests.auth.HTTPBasicAuth(username, password)`
-   - `API Key / Secret` $\rightarrow$ `X-API-Key: <key>`, `X-API-Secret: <secret>`
-   - `No Auth` $\rightarrow$ Clean headers without auth tokens.
-3. **Dynamic Custom Headers:** Merges any JSON object defined in `custom_headers` or `update_custom_headers`.
-4. **Timeout:** Enforces a strict 30-second network timeout.
+   - `Bearer Token` $\rightarrow$ requires `token`/`update_token`; sets `Authorization: Bearer <token>`
+   - `Basic Auth` $\rightarrow$ requires `username`/`update_username` and `password`/`update_password`; sets `requests.auth.HTTPBasicAuth(username, password)`
+   - `API Key / Secret` $\rightarrow$ requires `api_key`/`update_api_key` and reads optional `api_secret`/`update_api_secret` without crashing if unset; sets `X-API-Key` / `X-API-Secret`
+   - `No Auth` $\rightarrow$ Clean headers without auth tokens or credential lookups.
+3. **Failure Isolation (`employee_sync.py`):** Per-record and per-vendor errors (such as missing credentials on a single vendor) are logged to `Error Log`, marked `Failed` on the affected `Employee` record, and never halt remaining syncs (`run_sync` / `sync_employees`).
+4. **Dynamic Custom Headers:** Merges any JSON object defined in `custom_headers` or `update_custom_headers`.
+5. **Timeout:** Enforces a strict 30-second network timeout.
 
 ---
 
@@ -482,8 +487,9 @@ When the vendor API responds:
   - Clears `vendor_last_error`.
   - Stores returned `vendor_employee_id` and `vendor_uuid`.
   - Executes immediate `frappe.db.commit()`.
-- **HTTP 422 (Validation Error):** Formats detailed field-level validation errors from vendor JSON into `vendor_last_error`.
-- **HTTP 401/403 (Auth Failure):** Marks `vendor_last_sync_status = "Failed"` with `"Vendor Authentication Failed. Check credentials in Biometric Vendor Configuration."`
+- **HTTP 422 (Validation Error):** Formats detailed field-level validation errors from vendor JSON into `vendor_last_error` and persists a full `Error Log` entry.
+- **HTTP 401/403 (Auth Failure):** Marks `vendor_last_sync_status = "Failed"` with `"Vendor Authentication Failed. Check credentials in Biometric Vendor Configuration."` and logs the full request/response context to `Error Log`.
+- **All Failures (`_fail_and_log` / `_log_vendor_error`):** Every failure in either `Employee Update API` or `Employee Creation API` (missing vendor, config/auth errors, payload errors, network/timeout errors, HTTP 422/401/403/429/4xx/5xx, or unexpected exceptions) writes a structured JSON entry to the Frappe **Error Log** list (`reference_doctype="Employee"`, `reference_name=<employee>`) containing the operation type, vendor name, endpoint URL, HTTP method, status code, `modified_fields`, request payload, response body, and traceback.
 
 ---
 
@@ -538,14 +544,9 @@ Branches equipped with biometric devices can disable web check-in to prevent rem
 
 ### 5.3 Branch Name Normalization Engine
 
-In municipal records, Sion Hospital is written both with and without a comma. The normalization engine in `doc_events/employee_checkin.py` and `vendor_integration/employee_sync.py` ensures consistency:
-- Incoming: `"Lokmanya Tilak Municipal Medical College and General Hospital Sion"`
-- Normalized: `"Lokmanya Tilak Municipal Medical College and General Hospital, Sion"`
-
-Applied automatically on:
-- All incoming biometric c heck-in payloads.
-- Biometric vendor payload mapping transformations.
-- `Employee Checkin` form inserts.
+In municipal records, Sion Hospital is written both with and without a comma. The normalization engines ensure consistency in both directions:
+- **Inbound Check-ins (`doc_events/employee_checkin.py`):** Converts no-comma `"Lokmanya Tilak Municipal Medical College and General Hospital Sion"` $\rightarrow$ DB `"Lokmanya Tilak Municipal Medical College and General Hospital, Sion"` on incoming check-ins and `Employee Checkin` form inserts.
+- **Outbound Vendor Payloads (`biometric_vendor_payload_mapping.py` / `vendor_integration/employee_sync.py`):** Converts DB `"Lokmanya Tilak Municipal Medical College and General Hospital, Sion"` $\rightarrow$ vendor `"Lokmanya Tilak Municipal Medical College and General Hospital Sion"`.
 
 ---
 
@@ -695,10 +696,9 @@ def generate_normalized_username(user_id_input):
 
 ---
 
-### 7.5 Desk Workspace Auto-Navigation
-- **File:** `artem_hrms/public/js/redirect_bmc_hrms.js`
-- **Purpose:** Directs users from generic routes (`/desk`, `/desk/`, `/desk/people`) directly to the unified **`/desk/bmc-hrms`** workspace.
-- **Lifecycle Integration:** Hooks into Frappe's `app_ready` and `desk_ready` events with a `sessionStorage` guard (`bmc_hrms_redirected`) to eliminate redirect loops.
+### 7.5 Desk Workspace Auto-Navigation & Persistent Sidebar
+- **Auto-Navigation (`artem_hrms/public/js/redirect_bmc_hrms.js`):** Directs users from generic routes (`/desk`, `/desk/`, `/desk/people`) directly to the unified **`/desk/bmc-hrms`** workspace using a `sessionStorage` guard (`bmc_hrms_redirected`).
+- **Persistent Sidebar & Branding Lock (`artem_hrms/public/js/persistent_bmc_hrms_sidebar.js`):** Wraps `frappe.ui.Sidebar` (`setup`, `set_workspace_sidebar`, `resolve_sidebar`, `show_sidebar_for_module`) and `frappe.ui.SidebarHeader.make` so navigating across all BMC HRMS modules and child workspaces (`Employee Lifecycle`, `BMC Attendance` / Attendance Dashboard, `My Team`, Lifecycle DocTypes, HR DocTypes, Reports) keeps **`BMC HRMS`** fixed as the single parent sidebar and upper-left branding without remounting the sidebar DOM.
 
 ---
 

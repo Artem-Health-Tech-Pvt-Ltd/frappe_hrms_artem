@@ -4,7 +4,9 @@
 from frappe.model.document import Document
 
 BRANCH_MAPPING = {
-	"Lokmanya Tilak Municipal Medical College and General Hospital Sion": "Lokmanya Tilak Municipal Medical College and General Hospital, Sion"
+	"Lokmanya Tilak Municipal Medical College and General Hospital, Sion": (
+		"Lokmanya Tilak Municipal Medical College and General Hospital Sion"
+	)
 }
 
 
@@ -16,7 +18,7 @@ def normalize_branch_name(value):
 
 class BiometricVendorPayloadMapping(Document):
 	def transform_value(self, value):
-		"""Normalize branch name if 'branch' is configured."""
+		"""Normalize outgoing branch name if 'branch' is configured (DB with comma -> vendor without comma)."""
 		if self.frappe_field == "branch":
 			return normalize_branch_name(value)
 		return value

@@ -94,6 +94,7 @@
    "label": "Employee Creation API Authentication"
   },
   {
+   "default": "No Auth",
    "fieldname": "auth_type",
    "fieldtype": "Select",
    "label": "Auth Type",
@@ -103,25 +104,29 @@
    "depends_on": "eval:doc.auth_type=='Bearer Token'",
    "fieldname": "token",
    "fieldtype": "Password",
-   "label": "Token"
+   "label": "Token",
+   "mandatory_depends_on": "eval:doc.auth_type=='Bearer Token'"
   },
   {
    "depends_on": "eval:doc.auth_type=='Basic Auth'",
    "fieldname": "username",
    "fieldtype": "Data",
-   "label": "Username"
+   "label": "Username",
+   "mandatory_depends_on": "eval:doc.auth_type=='Basic Auth'"
   },
   {
    "depends_on": "eval:doc.auth_type=='Basic Auth'",
    "fieldname": "password",
    "fieldtype": "Password",
-   "label": "Password"
+   "label": "Password",
+   "mandatory_depends_on": "eval:doc.auth_type=='Basic Auth'"
   },
   {
    "depends_on": "eval:doc.auth_type=='API Key / Secret'",
    "fieldname": "api_key",
    "fieldtype": "Data",
-   "label": "API Key"
+   "label": "API Key",
+   "mandatory_depends_on": "eval:doc.auth_type=='API Key / Secret'"
   },
   {
    "depends_on": "eval:doc.auth_type=='API Key / Secret'",
@@ -152,25 +157,29 @@
    "depends_on": "eval:doc.update_auth_type=='Bearer Token'",
    "fieldname": "update_token",
    "fieldtype": "Password",
-   "label": "Update Token"
+   "label": "Update Token",
+   "mandatory_depends_on": "eval:doc.update_auth_type=='Bearer Token'"
   },
   {
    "depends_on": "eval:doc.update_auth_type=='Basic Auth'",
    "fieldname": "update_username",
    "fieldtype": "Data",
-   "label": "Update Username"
+   "label": "Update Username",
+   "mandatory_depends_on": "eval:doc.update_auth_type=='Basic Auth'"
   },
   {
    "depends_on": "eval:doc.update_auth_type=='Basic Auth'",
    "fieldname": "update_password",
    "fieldtype": "Password",
-   "label": "Update Password"
+   "label": "Update Password",
+   "mandatory_depends_on": "eval:doc.update_auth_type=='Basic Auth'"
   },
   {
    "depends_on": "eval:doc.update_auth_type=='API Key / Secret'",
    "fieldname": "update_api_key",
    "fieldtype": "Data",
-   "label": "Update API Key"
+   "label": "Update API Key",
+   "mandatory_depends_on": "eval:doc.update_auth_type=='API Key / Secret'"
   },
   {
    "depends_on": "eval:doc.update_auth_type=='API Key / Secret'",

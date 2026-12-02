@@ -27,6 +27,7 @@ add_to_apps_screen = [
 app_include_css = []
 app_include_js = [
     "/assets/artem_hrms/js/redirect_bmc_hrms.js",
+    "/assets/artem_hrms/js/persistent_bmc_hrms_sidebar.js",
 ]
 
 # include js, css files in header of web template
