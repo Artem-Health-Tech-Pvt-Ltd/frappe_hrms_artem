@@ -1,4 +1,5 @@
 import datetime as dt
+import json
 import uuid
 
 import frappe
@@ -90,6 +91,15 @@ def enqueue_employee_sync(doc, method):
                         modified_fields = list(changed)
                 except frappe.DoesNotExistError:
                     return
+                except Exception as e:
+                    _log_vendor_error(
+                        title=f"Vendor sync enqueue check failed ({vendor_name}) - {doc.name}",
+                        employee_name=doc.name,
+                        error_message=f"{type(e).__name__}: {e}",
+                        vendor_name=vendor_name,
+                        traceback_str=frappe.get_traceback(),
+                    )
+                    return
 
     frappe.enqueue(
         "artem_hrms.vendor_integration.employee_sync.run_sync",
@@ -152,81 +162,217 @@ def _api_fields_changed(doc, old, vendor_name):
 
 
 def run_sync(employee_name, retry_count=0, modified_fields=None):
-    """Background worker: call Vendor API using dynamic payload and write result back."""
-    try:
-        employee = frappe.get_doc("Employee", employee_name)
-    except frappe.DoesNotExistError:
-        return
+    """Background worker: call Vendor API using dynamic payload and write result back.
 
-    vendor_name = _get_vendor_for_branch(employee.branch)
-    if not vendor_name:
-        _mark_failed(
-            employee_name,
-            f"Branch '{employee.branch}' has no Biometric Vendor assigned. Sync skipped.",
+    Isolates per-record and per-vendor failures so one misconfigured or failing
+    vendor (such as missing credentials) logs the error and never aborts other syncs.
+    """
+    vendor_name = None
+    try:
+        try:
+            employee = frappe.get_doc("Employee", employee_name)
+        except frappe.DoesNotExistError:
+            return {"status": "skipped", "employee": employee_name, "reason": "Employee does not exist"}
+
+        vendor_name = _get_vendor_for_branch(employee.branch)
+        if not vendor_name:
+            msg = f"Branch '{employee.branch}' has no Biometric Vendor assigned. Sync skipped."
+            return _fail_and_log(
+                title=f"Vendor Sync Error: No Vendor Assigned ({employee_name})",
+                employee_name=employee_name,
+                error_message=msg,
+                modified_fields=modified_fields,
+            )
+
+        try:
+            vendor_config = frappe.get_doc("Biometric Vendor Configuration", vendor_name)
+        except frappe.DoesNotExistError:
+            msg = f"Configured vendor '{vendor_name}' does not exist. Sync skipped."
+            return _fail_and_log(
+                title=f"Vendor Sync Error: Missing Vendor '{vendor_name}' ({employee_name})",
+                employee_name=employee_name,
+                error_message=msg,
+                vendor_name=vendor_name,
+                modified_fields=modified_fields,
+            )
+
+        if not vendor_config.is_active:
+            return {"status": "skipped", "employee": employee_name, "vendor": vendor_name, "reason": "Vendor is inactive"}
+
+        _set_status(employee_name, PENDING)
+
+        # Initial sync check:
+        # If the employee was already synced, or already has a vendor ID / vendor UUID assigned,
+        # then subsequent calls must call the update API. Creation API is never called a 2nd time.
+        is_initial_synced = (
+            employee.get("vendor_last_sync_status") == SYNCED
+            or bool(employee.get("vendor_employee_id"))
+            or bool(employee.get("vendor_uuid"))
         )
-        return
+        is_update = bool(is_initial_synced)
+        op_label = "Update API" if is_update else "Create API"
+        endpoint_url, http_method = api.resolve_endpoint_spec(vendor_config, is_update=is_update)
 
-    try:
-        vendor_config = frappe.get_doc("Biometric Vendor Configuration", vendor_name)
-    except frappe.DoesNotExistError:
-        _mark_failed(
+        # Validate active auth mode & credentials before building/sending payload
+        try:
+            api.resolve_vendor_auth(vendor_config, is_update=is_update, validate_required=True)
+        except api.VendorConfigurationError as cfg_err:
+            return _fail_and_log(
+                title=f"Vendor {op_label} Config Error ({vendor_name}) - {employee_name}",
+                employee_name=employee_name,
+                error_message=str(cfg_err),
+                vendor_name=vendor_name,
+                is_update=is_update,
+                url=endpoint_url,
+                method=http_method,
+                modified_fields=modified_fields,
+                traceback_str=frappe.get_traceback(),
+            )
+
+        # Build dynamic payload from vendor mapping child table
+        try:
+            payload = build_payload(
+                employee,
+                vendor_config,
+                is_update=is_update,
+                modified_fields=modified_fields if is_update else None,
+            )
+        except (ValueError, frappe.ValidationError) as val_err:
+            return _fail_and_log(
+                title=f"Vendor {op_label} Payload Error ({vendor_name}) - {employee_name}",
+                employee_name=employee_name,
+                error_message=str(val_err),
+                vendor_name=vendor_name,
+                is_update=is_update,
+                url=endpoint_url,
+                method=http_method,
+                modified_fields=modified_fields,
+                traceback_str=frappe.get_traceback(),
+            )
+
+        # Execute request via dynamic HTTP client
+        try:
+            status, body = api.send_vendor_request(vendor_config, payload, is_update=is_update)
+        except (api.VendorConfigurationError, frappe.ValidationError) as cfg_err:
+            return _fail_and_log(
+                title=f"Vendor {op_label} Config Error ({vendor_name}) - {employee_name}",
+                employee_name=employee_name,
+                error_message=str(cfg_err),
+                vendor_name=vendor_name,
+                is_update=is_update,
+                url=endpoint_url,
+                method=http_method,
+                payload=payload,
+                modified_fields=modified_fields,
+                traceback_str=frappe.get_traceback(),
+            )
+        except Exception as e:
+            return _fail_and_log(
+                title=f"Vendor {op_label} Network Error ({vendor_name}) - {employee_name}",
+                employee_name=employee_name,
+                error_message=f"Network/timeout error: {type(e).__name__}: {e}",
+                vendor_name=vendor_name,
+                is_update=is_update,
+                url=endpoint_url,
+                method=http_method,
+                payload=payload,
+                modified_fields=modified_fields,
+                traceback_str=frappe.get_traceback(),
+            )
+
+        outcome = _handle_response(
             employee_name,
-            f"Configured vendor '{vendor_name}' does not exist. Sync skipped.",
-        )
-        return
-
-    if not vendor_config.is_active:
-        return
-
-    _set_status(employee_name, PENDING)
-
-    # Initial sync check:
-    # If the employee was already synced, or already has a vendor ID / vendor UUID assigned,
-    # then subsequent calls must call the update API. Creation API is never called a 2nd time.
-    is_initial_synced = (
-        employee.get("vendor_last_sync_status") == SYNCED
-        or bool(employee.get("vendor_employee_id"))
-        or bool(employee.get("vendor_uuid"))
-    )
-    is_update = bool(is_initial_synced)
-
-    # Build dynamic payload from vendor mapping child table
-    try:
-        payload = build_payload(
-            employee,
-            vendor_config,
+            status,
+            body,
+            retry_count,
+            modified_fields=modified_fields,
             is_update=is_update,
-            modified_fields=modified_fields if is_update else None,
+            vendor_name=vendor_name,
+            url=endpoint_url,
+            method=http_method,
+            payload=payload,
         )
-    except ValueError as val_err:
-        _mark_failed(employee_name, str(val_err))
-        return
+        if outcome and outcome.get("status") == FAILED:
+            return {
+                "status": FAILED,
+                "employee": employee_name,
+                "vendor": vendor_name,
+                "http_status": status,
+                "reason": outcome.get("reason"),
+            }
+        return {"status": "processed", "employee": employee_name, "vendor": vendor_name, "http_status": status}
 
-    # Execute request via dynamic HTTP client
-    try:
-        status, body = api.send_vendor_request(vendor_config, payload, is_update=is_update)
-    except Exception as e:
-        _mark_failed(employee_name, f"Network/timeout error: {type(e).__name__}: {e}")
-        frappe.log_error(
-            title=f"Vendor network error for {employee_name}",
-            message=frappe.get_traceback(),
+    except Exception as unexpected_err:
+        err_msg = f"Unexpected vendor sync error ({vendor_name or 'Unknown'}): {type(unexpected_err).__name__}: {unexpected_err}"
+        try:
+            _mark_failed(employee_name, err_msg)
+        except Exception:
+            pass
+        _log_vendor_error(
+            title=f"Vendor Sync Unexpected Error ({vendor_name or 'Unknown'}) - {employee_name}",
+            employee_name=employee_name,
+            error_message=err_msg,
+            vendor_name=vendor_name,
+            modified_fields=modified_fields,
+            traceback_str=frappe.get_traceback(),
         )
-        return
+        return {"status": FAILED, "employee": employee_name, "vendor": vendor_name, "reason": err_msg}
 
-    _handle_response(
-        employee_name,
-        status,
-        body,
-        retry_count,
-        modified_fields=modified_fields,
-        is_update=is_update,
-    )
+
+@frappe.whitelist()
+def sync_employees(employee_names=None):
+    """Run vendor synchronization for multiple employees with per-record/per-vendor isolation.
+
+    Failures on one vendor configuration or employee record are logged and recorded
+    without halting the remaining employees or other vendors.
+    """
+    if isinstance(employee_names, str):
+        import json
+        try:
+            employee_names = json.loads(employee_names)
+        except ValueError:
+            employee_names = [e.strip() for e in employee_names.split(",") if e.strip()]
+
+    if not employee_names:
+        employee_names = frappe.get_all(
+            "Employee",
+            filters={
+                "status": "Active",
+                "branch": ["is", "set"],
+                "vendor_last_sync_status": ["!=", SYNCED],
+            },
+            pluck="name",
+        )
+
+    summary = {"total": len(employee_names), "processed": 0, "failed": 0, "skipped": 0, "errors": []}
+    for emp_name in employee_names:
+        try:
+            res = run_sync(emp_name) or {}
+            st = res.get("status")
+            if st == FAILED:
+                summary["failed"] += 1
+                summary["errors"].append({
+                    "employee": emp_name,
+                    "vendor": res.get("vendor"),
+                    "reason": res.get("reason"),
+                })
+            elif st == "skipped":
+                summary["skipped"] += 1
+            else:
+                summary["processed"] += 1
+        except Exception as e:
+            summary["failed"] += 1
+            err_msg = f"Unhandled sync error for {emp_name}: {type(e).__name__}: {e}"
+            summary["errors"].append({"employee": emp_name, "reason": err_msg})
+            frappe.log_error(title=f"Bulk vendor sync error for {emp_name}", message=frappe.get_traceback())
+
+    return summary
 
 
 def build_payload(doc, vendor_config, is_update=False, modified_fields=None):
     """Constructs the outgoing payload dictionary based on child table field mappings.
     - If is_update=True:
-        Only includes modified fields along with the mandatory UUID (attendance_device_id).
+        Includes modified fields, any field marked is_mandatory=1, and the mandatory UUID (attendance_device_id).
     - If is_update=False:
         Includes all mapped fields and validates mandatory constraints.
     """
@@ -247,20 +393,24 @@ def build_payload(doc, vendor_config, is_update=False, modified_fields=None):
         if not row.frappe_field or not row.vendor_key:
             continue
 
-        # In update mode, skip fields that were not modified,
-        # but ALWAYS keep attendance_device_id
+        # In update mode, skip fields that were not modified unless they are
+        # attendance_device_id (UUID) or flagged is_mandatory=1
+        is_mandatory = bool(getattr(row, "is_mandatory", 0)) and str(getattr(row, "is_mandatory", 0)) != "0"
         if is_update and modified_set is not None:
-            if row.frappe_field != "attendance_device_id" and row.frappe_field not in modified_set:
+            if row.frappe_field != "attendance_device_id" and row.frappe_field not in modified_set and not is_mandatory:
                 continue
 
         field_val = doc.get(row.frappe_field)
 
-        # Handle Branch normalization (vendor without comma -> DB with comma)
+        # Handle Outgoing Branch normalization (DB with comma -> vendor payload without comma)
         if hasattr(row, "transform_value"):
             field_val = row.transform_value(field_val)
         elif row.frappe_field == "branch" and field_val:
-            if str(field_val).strip() == "Lokmanya Tilak Municipal Medical College and General Hospital Sion":
-                field_val = "Lokmanya Tilak Municipal Medical College and General Hospital, Sion"
+            from artem_hrms.artem_hrms.doctype.biometric_vendor_payload_mapping.biometric_vendor_payload_mapping import (
+                normalize_branch_name,
+            )
+
+            field_val = normalize_branch_name(field_val)
 
         if row.frappe_field == "custom_administrative_officer" and field_val:
             field_val = frappe.db.get_value("Employee", field_val, "attendance_device_id")
@@ -315,7 +465,20 @@ def _split_name(employee_name, first_name, last_name):
     return parts[0], " ".join(parts[1:-1]), parts[-1]
 
 
-def _handle_response(employee_name, status, body, retry_count, modified_fields=None, is_update=False):
+def _handle_response(
+    employee_name,
+    status,
+    body,
+    retry_count,
+    modified_fields=None,
+    is_update=False,
+    vendor_name=None,
+    url=None,
+    method=None,
+    payload=None,
+):
+    op_label = "Update API" if is_update else "Create API"
+
     if status in (200, 201):
         data = body.get("data") if (isinstance(body, dict) and "data" in body) else body
         if isinstance(data, list) and len(data) > 0:
@@ -352,33 +515,55 @@ def _handle_response(employee_name, status, body, retry_count, modified_fields=N
             update_modified=False,
         )
         frappe.db.commit()
-        return
+        return {"status": SYNCED}
+
+    common_ctx = dict(
+        employee_name=employee_name,
+        vendor_name=vendor_name,
+        is_update=is_update,
+        url=url,
+        method=method,
+        payload=payload,
+        http_status=status,
+        response_body=body,
+        modified_fields=modified_fields,
+    )
 
     if status == 422:
-        _mark_failed(employee_name, _format_422(body))
-        return
+        return _fail_and_log(
+            title=f"Vendor {op_label} HTTP 422 Validation Error ({vendor_name or 'Vendor'}) - {employee_name}",
+            error_message=_format_422(body),
+            **common_ctx,
+        )
 
     if status in (401, 403):
-        _mark_failed(
-            employee_name,
-            f"Vendor Authentication Failed (HTTP {status}). Check credentials in Biometric Vendor Configuration.",
+        return _fail_and_log(
+            title=f"Vendor {op_label} HTTP {status} Auth Error ({vendor_name or 'Vendor'}) - {employee_name}",
+            error_message=f"Vendor Authentication Failed (HTTP {status}). Check credentials in Biometric Vendor Configuration.",
+            **common_ctx,
         )
-        return
 
     if status == 429:
         if retry_count >= MAX_429_RETRIES:
-            _mark_failed(
-                employee_name,
-                f"Rate limited (429) after {retry_count} retries. Manual intervention needed.",
+            return _fail_and_log(
+                title=f"Vendor {op_label} HTTP 429 Rate Limit Exhausted ({vendor_name or 'Vendor'}) - {employee_name}",
+                error_message=f"Rate limited (429) after {retry_count} retries. Manual intervention needed.",
+                **common_ctx,
             )
-            return
-        _retry_with_delay(employee_name, retry_count, modified_fields=modified_fields)
-        return
 
-    err_msg = body.get("message", body.get("raw", "")) if isinstance(body, dict) else str(body)
-    _mark_failed(
-        employee_name,
-        f"Vendor returned HTTP {status}. {err_msg}".strip(),
+        _log_vendor_error(
+            title=f"Vendor {op_label} HTTP 429 Retry #{retry_count + 1} ({vendor_name or 'Vendor'}) - {employee_name}",
+            error_message=f"Rate limited (HTTP 429) on attempt {retry_count + 1}; scheduling retry.",
+            **common_ctx,
+        )
+        _retry_with_delay(employee_name, retry_count, modified_fields=modified_fields)
+        return {"status": PENDING}
+
+    raw_msg = body.get("message", body.get("raw", "")) if isinstance(body, dict) else str(body)
+    return _fail_and_log(
+        title=f"Vendor {op_label} HTTP {status} Error ({vendor_name or 'Vendor'}) - {employee_name}",
+        error_message=f"Vendor returned HTTP {status}. {raw_msg}".strip(),
+        **common_ctx,
     )
 
 
@@ -441,6 +626,102 @@ def _set_status(employee_name, status):
         update_modified=False,
     )
     frappe.db.commit()
+
+
+def _log_vendor_error(
+    title,
+    employee_name,
+    error_message,
+    vendor_name=None,
+    is_update=False,
+    url=None,
+    method=None,
+    payload=None,
+    http_status=None,
+    response_body=None,
+    modified_fields=None,
+    traceback_str=None,
+):
+    """Persist detailed vendor API sync errors (Update / Create) to the Frappe Error Log DocType."""
+    try:
+        details = {
+            "operation": "Employee Update API" if is_update else "Employee Creation API",
+            "is_update": bool(is_update),
+            "employee": employee_name,
+            "vendor": vendor_name,
+            "endpoint_url": url,
+            "http_method": method,
+            "http_status": http_status,
+            "modified_fields": list(modified_fields) if modified_fields is not None else None,
+            "error_message": error_message,
+            "request_payload": payload,
+            "response_body": response_body,
+        }
+        if traceback_str:
+            details["traceback"] = traceback_str
+
+        if hasattr(frappe, "as_json"):
+            message_str = frappe.as_json(details, indent=2)
+        else:
+            message_str = json.dumps(details, indent=2, default=str)
+
+        safe_title = str(title)[:140]
+        try:
+            frappe.log_error(
+                title=safe_title,
+                message=message_str,
+                reference_doctype="Employee" if employee_name else None,
+                reference_name=employee_name or None,
+            )
+        except TypeError:
+            frappe.log_error(title=safe_title, message=message_str)
+
+        if hasattr(frappe, "db") and hasattr(frappe.db, "commit"):
+            frappe.db.commit()
+    except Exception:
+        pass
+
+
+def _fail_and_log(
+    title,
+    employee_name,
+    error_message,
+    vendor_name=None,
+    is_update=False,
+    url=None,
+    method=None,
+    payload=None,
+    http_status=None,
+    response_body=None,
+    modified_fields=None,
+    traceback_str=None,
+):
+    """Mark Employee sync status as Failed and record a detailed entry in Error Log."""
+    try:
+        _mark_failed(employee_name, error_message)
+    except Exception:
+        pass
+    _log_vendor_error(
+        title=title,
+        employee_name=employee_name,
+        error_message=error_message,
+        vendor_name=vendor_name,
+        is_update=is_update,
+        url=url,
+        method=method,
+        payload=payload,
+        http_status=http_status,
+        response_body=response_body,
+        modified_fields=modified_fields,
+        traceback_str=traceback_str,
+    )
+    return {
+        "status": FAILED,
+        "employee": employee_name,
+        "vendor": vendor_name,
+        "http_status": http_status,
+        "reason": error_message,
+    }
 
 
 def _mark_failed(employee_name, error_message):
